@@ -1,7 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod compare;
 mod engine;
 mod model;
+#[cfg(windows)]
+mod names;
 #[cfg(windows)]
 mod portable;
 mod report;
@@ -74,6 +77,11 @@ impl Settings {
 #[derive(Default)]
 struct Results {
     target: String,
+    mode: &'static str,
+    started_at: String,
+    tcp_scope: String,
+    coverage: Option<(usize, usize)>,
+    finished: bool,
     progress: Option<(String, f32)>,
     hosts: Vec<Host>,
     ports: Vec<(usize, usize)>,
@@ -86,8 +94,55 @@ struct Results {
 }
 
 impl Results {
+    fn incomplete_hosts(&self) -> usize {
+        self.hosts.iter().filter(|h| h.status != "ok").count()
+    }
+
+    fn missing_hosts(&self) -> usize {
+        self.total
+            .unwrap_or_default()
+            .saturating_sub(self.hosts.len())
+    }
+
+    fn inventory_incomplete(&self) -> bool {
+        !self.finished
+            || self.cancelled
+            || self.total != Some(self.hosts.len())
+            || self.coverage.is_some_and(|(done, total)| done < total)
+            || self.messages.iter().any(|m| m.1)
+    }
+
+    fn incomplete(&self) -> bool {
+        self.inventory_incomplete() || self.incomplete_hosts() > 0
+    }
+
+    fn status(&self) -> &'static str {
+        if !self.finished {
+            "Выполняется"
+        } else if self.cancelled {
+            "Остановлено · неполный отчёт"
+        } else if self.incomplete() {
+            "Завершено · неполный отчёт"
+        } else if !self.messages.is_empty() {
+            "Завершено с предупреждениями"
+        } else {
+            "Завершено"
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        self.finished && !self.target.is_empty()
+    }
+
     fn receive(&mut self, event: Event) {
         match event {
+            Event::Coverage { checked, planned } => self.coverage = Some((checked, planned)),
+            #[cfg(windows)]
+            Event::Name(index, name) => {
+                if let Some(host) = self.hosts.get_mut(index) {
+                    host.hostname = name;
+                }
+            }
             #[cfg(windows)]
             Event::Progress(stage, fraction) => self.progress = Some((stage, fraction)),
             Event::Found(n) => {
@@ -107,17 +162,25 @@ impl Results {
     }
 
     fn save(&mut self, frame: &eframe::Frame, format: Format, deep: bool) {
+        if !self.can_save() {
+            return;
+        }
         let ext = format.extension();
         let stem = if deep {
             "deep_scan_results"
         } else {
             "scan_results"
         };
+        let suffix = if self.incomplete() { "_incomplete" } else { "" };
         let Some(mut path) = rfd::FileDialog::new()
             .set_parent(frame)
-            .set_title("Сохранить отчёт")
+            .set_title(if self.incomplete() {
+                "Сохранить неполный отчёт"
+            } else {
+                "Сохранить отчёт"
+            })
             .add_filter(format!("Отчёт {}", ext.to_uppercase()), &[ext])
-            .set_file_name(format!("{stem}.{ext}"))
+            .set_file_name(format!("{stem}{suffix}.{ext}"))
             .save_file()
         else {
             return;
@@ -136,7 +199,7 @@ impl Results {
                 return;
             }
         }
-        self.notice = Some(match report::save(&path, format, &self.hosts) {
+        self.notice = Some(match report::save(&path, format, self) {
             Ok(()) => (format!("Сохранено в {}", path.display()), false),
             Err(e) => (format!("Не удалось сохранить отчёт: {e}"), true),
         });
@@ -190,6 +253,7 @@ struct Scanner {
     settings: Settings,
     deep: bool,
     results: [Results; 2],
+    comparisons: [compare::Comparison; 2],
     format: Format,
     job: Option<Job>,
     components: Option<engine::Components>,
@@ -207,6 +271,7 @@ impl Scanner {
             settings: Settings::new(),
             deep: false,
             results: Default::default(),
+            comparisons: Default::default(),
             format: Format::Csv,
             job: None,
             components: None,
@@ -252,14 +317,14 @@ impl Scanner {
             Target::Network(net) => net.to_string(),
         };
         self.results[self.deep as usize] = Results {
-            target: format!(
-                "{target}   ·   {}",
-                if path.is_some() {
-                    "Расширенный"
-                } else {
-                    "Portable"
-                }
-            ),
+            target,
+            started_at: compare::local_time(),
+            tcp_scope: plan.tcp_scope(),
+            mode: if path.is_some() {
+                "Расширенный"
+            } else {
+                "Portable"
+            },
             ..Default::default()
         };
         self.job = Some(Job::start(plan, path, ctx.clone()));
@@ -287,12 +352,14 @@ impl Scanner {
                 result.receive(event);
             }
             if done {
+                result.finished = true;
                 result.cancelled = job.stop.load(Ordering::Relaxed);
                 if job.thread.join().is_err() {
                     result
                         .messages
                         .push(("Сбой потока сканирования".into(), true));
                 }
+                self.comparisons[self.deep as usize].remember(result);
             } else {
                 self.job = Some(job);
                 ctx.request_repaint_after(Duration::from_millis(150));

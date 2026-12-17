@@ -82,6 +82,7 @@ impl Host {
 #[derive(Default, Debug)]
 pub struct Run {
     pub hosts: BTreeMap<Ipv4Addr, Host>,
+    pub addresses_scanned: Option<usize>,
     pub error: String,
     pub warnings: String,
     pub timed_out: bool,

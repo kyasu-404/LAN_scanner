@@ -249,21 +249,30 @@ fn exports_keep_empty_hosts_and_escape_untrusted_text() {
     hosts[0].hostname = "<lab & office>".into();
     hosts[0].vendor = "  =1+1".into();
     hosts[1].status = "timeout";
+    let results = Results {
+        hosts,
+        target: "192.0.2.0/24".into(),
+        mode: "Расширенный",
+        total: Some(2),
+        finished: true,
+        ..Default::default()
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("отчёт");
-    report::save(&path, Format::Html, &hosts).unwrap();
+    report::save(&path, Format::Html, &results).unwrap();
     let html = fs::read_to_string(&path).unwrap();
     assert!(html.contains("&lt;lab &amp; office&gt;"));
     assert!(html.contains("<td>3</td>"));
-    report::save(&path, Format::Json, &hosts).unwrap();
+    report::save(&path, Format::Json, &results).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json[0]["ip"], "192.0.2.10");
-    assert_eq!(json[0]["ports"][0]["port"], 445);
-    assert_eq!(json[1]["status"], "timeout");
-    report::save(&path, Format::Csv, &hosts).unwrap();
+    assert_eq!(json["hosts"][0]["ip"], "192.0.2.10");
+    assert_eq!(json["hosts"][0]["ports"][0]["port"], 445);
+    assert_eq!(json["hosts"][1]["status"], "timeout");
+    assert_eq!(json["scan"]["incomplete_hosts"], 1);
+    report::save(&path, Format::Csv, &results).unwrap();
     assert!(fs::read(&path).unwrap().starts_with(b"\xef\xbb\xbf"));
     let mut csv = csv::Reader::from_path(&path).unwrap();
-    assert_eq!(csv.headers().unwrap().len(), 13);
+    assert_eq!(csv.headers().unwrap().len(), 23);
     let records = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(&records[0][3], "'  =1+1");
@@ -344,7 +353,12 @@ fn portable_loopback_without_external_programs() {
     )
     .unwrap();
     let mut results = Results::default();
-    portable::execute(plan, &AtomicBool::new(false), |ev| results.receive(ev));
+    portable::execute(plan, &AtomicBool::new(false), |ev| {
+        if matches!(ev, Event::Name(..)) {
+            assert_eq!(results.hosts.len(), 1);
+        }
+        results.receive(ev);
+    });
     server.join().unwrap();
     let h = &results.hosts[0];
     assert_eq!(h.status, "ok");
@@ -353,7 +367,11 @@ fn portable_loopback_without_external_programs() {
     assert_eq!(h.ports[0].product, "Example");
     assert_eq!(h.ports[0].version, "1.2");
     let dir = tempfile::tempdir().unwrap();
-    report::save(&dir.path().join("отчёт.json"), Format::Json, &results.hosts).unwrap();
+    results.finished = true;
+    results.target = "127.0.0.1/32".into();
+    results.mode = "Portable";
+    assert_eq!(results.coverage, Some((1, 1)));
+    report::save(&dir.path().join("отчёт.json"), Format::Json, &results).unwrap();
 }
 
 #[cfg(windows)]
@@ -391,6 +409,7 @@ fn unavailable_components_start_portable_job_automatically() {
         },
         deep: false,
         results: Default::default(),
+        comparisons: Default::default(),
         format: Format::Json,
         job: None,
         components: None,
@@ -411,7 +430,143 @@ fn unavailable_components_start_portable_job_automatically() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(app.input_error.is_empty());
-    assert!(app.results[0].target.contains("Portable"));
+    assert_eq!(app.results[0].mode, "Portable");
     assert_eq!(app.results[0].hosts[0].status, "ok");
     assert_eq!(app.results[0].ports.len(), 1);
+}
+
+fn ready_results() -> Results {
+    Results {
+        target: "192.168.0.0/16".into(),
+        mode: "Portable",
+        finished: true,
+        total: Some(1),
+        hosts: vec![host(10)],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn export_is_locked_until_worker_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing");
+    fs::write(&path, "keep").unwrap();
+    let mut r = ready_results();
+    r.finished = false;
+    assert!(!r.can_save());
+    for format in [Format::Csv, Format::Json, Format::Html] {
+        assert!(report::save(&path, format, &r).is_err());
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    r.finished = true;
+    assert!(r.can_save());
+    assert!(!r.incomplete());
+}
+
+#[test]
+fn discovery_cutoff_marks_all_formats_even_when_hosts_are_ok() {
+    let mut r = ready_results();
+    r.receive(Event::Coverage {
+        checked: 4800,
+        planned: 65534,
+    });
+    assert!(r.incomplete());
+    r.receive(Event::Message("Лимит <120> & проверка".into(), true));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report");
+    report::save(&path, Format::Json, &r).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["scan"]["incomplete"], true);
+    assert_eq!(json["scan"]["addresses_checked"], 4800);
+    assert_eq!(json["scan"]["addresses_planned"], 65534);
+    assert_eq!(json["scan"]["target"], "192.168.0.0/16");
+    assert_eq!(json["scan"]["incomplete_hosts"], 0);
+    assert!(
+        json["scan"]["messages"][0]
+            .as_str()
+            .unwrap()
+            .contains("Лимит")
+    );
+    report::save(&path, Format::Html, &r).unwrap();
+    let html = fs::read_to_string(&path).unwrap();
+    assert!(html.contains("неполный отчёт"));
+    assert!(html.contains("4800 из 65534"));
+    assert!(html.contains("Лимит &lt;120&gt; &amp; проверка"));
+    report::save(&path, Format::Csv, &r).unwrap();
+    let mut csv = csv::Reader::from_path(&path).unwrap();
+    let row = csv
+        .deserialize::<std::collections::HashMap<String, String>>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["Incomplete"], "true");
+    assert_eq!(row["Addresses checked"], "4800");
+    assert_eq!(row["Addresses planned"], "65534");
+    assert_eq!(row["Mode"], "Portable");
+    assert!(row["Messages"].contains("Лимит"));
+}
+
+#[test]
+fn cancelled_before_first_batch_still_exports_summary() {
+    let mut r = ready_results();
+    r.cancelled = true;
+    r.hosts.clear();
+    assert!(r.can_save());
+    assert_eq!(r.missing_hosts(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report");
+    report::save(&path, Format::Csv, &r).unwrap();
+    let rows = csv::Reader::from_path(&path)
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&rows[0][0], "");
+    assert!(rows[0][15].contains("Остановлено"));
+    report::save(&path, Format::Json, &r).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["scan"]["cancelled"], true);
+    assert_eq!(json["scan"]["incomplete"], true);
+    assert_eq!(json["hosts"], serde_json::json!([]));
+}
+
+#[test]
+fn empty_ports_do_not_imply_a_successful_scan() {
+    let mut r = ready_results();
+    assert_eq!(r.empty_message(false).0, "Открытые TCP-порты не найдены");
+    for status in ["timeout", "error", "partial", "no_response"] {
+        r.hosts[0].status = status;
+        assert_eq!(r.incomplete_hosts(), 1);
+        assert!(r.empty_message(false).0.contains("неполные"));
+    }
+    r.hosts[0].status = "ok";
+    r.total = Some(3);
+    assert_eq!(r.missing_hosts(), 2);
+    assert!(r.empty_message(false).0.contains("неполные"));
+    r.cancelled = true;
+    assert!(r.empty_message(false).0.contains("остановлено"));
+    assert!(r.empty_message(true).0.contains("Ожидание"));
+}
+
+#[test]
+fn nmap_coverage_comes_from_run_statistics() {
+    let mut r = Results {
+        target: "192.0.2.0/24".into(),
+        mode: "Расширенный",
+        finished: true,
+        ..Default::default()
+    };
+    let plan = Plan::network("192.0.2.0/24", Profile::Fast, "", false, false, 32).unwrap();
+    scan::execute(
+        plan,
+        &AtomicBool::new(false),
+        |_, _, _| {
+            xml::parse(br#"<nmaprun><runstats><finished exit="success"/><hosts up="0" down="50" total="50"/></runstats></nmaprun>"#)
+        },
+        |ev| r.receive(ev),
+    );
+    assert_eq!(r.coverage, Some((50, 256)));
+    assert!(r.incomplete());
+    assert!(r.empty_message(false).0.contains("завершить"));
 }

@@ -1,5 +1,6 @@
 use crate::{
     model::{Host, Port},
+    names::Names,
     scan::{Event, Plan, Profile, Target},
     windows_net,
 };
@@ -138,7 +139,7 @@ fn discover(plan: &Plan, stop: &AtomicBool, send: &mut impl FnMut(Event)) -> Vec
         Target::Network(net) => (net.hosts().collect::<Vec<_>>(), net.prefix_len() == 32),
         Target::Single(ip) => (vec![ip], true),
     };
-    let mut replies = vec![false; ips.len()];
+    let mut replies = vec![None; ips.len()];
     let mut done = 0;
     work(
         ips.len(),
@@ -147,7 +148,7 @@ fn discover(plan: &Plan, stop: &AtomicBool, send: &mut impl FnMut(Event)) -> Vec
         Instant::now() + Duration::from_secs(120),
         |i| windows_net::ping(ips[i]),
         |i, up| {
-            replies[i] = up;
+            replies[i] = Some(up);
             done += 1;
             if done % 16 == 0 || done == ips.len() {
                 send(Event::Progress(
@@ -157,6 +158,10 @@ fn discover(plan: &Plan, stop: &AtomicBool, send: &mut impl FnMut(Event)) -> Vec
             }
         },
     );
+    send(Event::Coverage {
+        checked: done,
+        planned: ips.len(),
+    });
     if done < ips.len() && !stop.load(Ordering::Relaxed) {
         send(Event::Message(
             format!(
@@ -169,6 +174,9 @@ fn discover(plan: &Plan, stop: &AtomicBool, send: &mut impl FnMut(Event)) -> Vec
     let table = windows_net::neighbors();
     let mut hosts = vec![];
     for (ip, up) in ips.into_iter().zip(replies) {
+        let Some(up) = up else {
+            continue;
+        };
         let mac = table.get(&ip);
         if !single && !up && mac.is_none() {
             continue;
@@ -249,12 +257,14 @@ pub fn execute(plan: Plan, stop: &AtomicBool, mut send: impl FnMut(Event)) {
     let batch = plan.batch.min(capacity);
     let mut iter = hosts.into_iter();
     let mut finished = 0;
+    let mut names = Names::new();
     while iter.len() > 0 && !stop.load(Ordering::Relaxed) {
         let mut group: Vec<_> = iter.by_ref().take(batch).collect();
         let ips: Vec<_> = group.iter().map(|h| h.ip).collect();
         let width = group.len();
         let mut checked = vec![0usize; width];
         let mut errors = vec![0usize; width];
+        let mut timeouts = vec![0usize; width];
         let mut done = 0;
         let mut progress = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(plan.profile.seconds());
@@ -277,7 +287,10 @@ pub fn execute(plan: Plan, stop: &AtomicBool, mut send: impl FnMut(Event)) {
                         if matches!(
                             e.kind(),
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) => {}
+                        ) =>
+                    {
+                        timeouts[index] += 1
+                    }
                     Err(error) => {
                         if errors[index] == 0 {
                             h.detail = format!("TCP {} — {error}", ports[i / width]);
@@ -288,6 +301,7 @@ pub fn execute(plan: Plan, stop: &AtomicBool, mut send: impl FnMut(Event)) {
                 checked[index] += 1;
                 done += 1;
                 if progress.elapsed() >= Duration::from_millis(250) {
+                    names.drain(&mut send);
                     let completed = finished * ports.len() + done;
                     let all = total * ports.len();
                     send(Event::Progress(
@@ -298,20 +312,6 @@ pub fn execute(plan: Plan, stop: &AtomicBool, mut send: impl FnMut(Event)) {
                 }
             },
         );
-        if !stop.load(Ordering::Relaxed) {
-            send(Event::Progress(
-                "Определение имён хостов".into(),
-                (finished + width) as f32 / total as f32,
-            ));
-            work(
-                width,
-                4,
-                stop,
-                Instant::now() + Duration::from_secs(10),
-                |i| windows_net::hostname(ips[i]),
-                |i, name| group[i].hostname = name,
-            );
-        }
         for (i, h) in group.iter_mut().enumerate() {
             if checked[i] < ports.len() {
                 h.status = if checked[i] > 0 { "partial" } else { "timeout" };
@@ -335,12 +335,32 @@ pub fn execute(plan: Plan, stop: &AtomicBool, mut send: impl FnMut(Event)) {
             } else if h.status == "no_response" {
                 h.detail = "Нет ответа на ICMP или TCP.".into();
             }
+            if timeouts[i] > 0 {
+                if h.status == "ok" {
+                    h.status = if timeouts[i] == ports.len() {
+                        "timeout"
+                    } else {
+                        "partial"
+                    };
+                }
+                if !h.detail.is_empty() {
+                    h.detail.push(' ');
+                }
+                h.detail.push_str(&format!(
+                    "Без ответа за {CONNECT_MS} мс: {} TCP-портов.",
+                    timeouts[i]
+                ));
+            }
             h.ports.sort_by_key(|p| p.port);
             h.classify();
         }
-        finished += width;
         send(Event::Batch(group));
+        if !stop.load(Ordering::Relaxed) {
+            names.enqueue(finished, &ips);
+        }
+        finished += width;
     }
+    names.finish(stop, &mut send);
 }
 
 #[cfg(test)]

@@ -68,9 +68,7 @@ pub enum Target {
 pub struct Plan {
     pub target: Target,
     pub batch: usize,
-    #[cfg(windows)]
     pub profile: Profile,
-    #[cfg(windows)]
     pub custom: Option<String>,
     #[cfg(windows)]
     pub versions: bool,
@@ -79,6 +77,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn tcp_scope(&self) -> String {
+        self.custom.clone().unwrap_or_else(|| {
+            match self.profile {
+                Profile::Fast => "FAST",
+                Profile::Balanced => "BALANCED",
+                Profile::Full => "FULL",
+            }
+            .into()
+        })
+    }
+
     pub fn network(
         input: &str,
         profile: Profile,
@@ -140,9 +149,7 @@ impl Plan {
         Ok(Self {
             target,
             batch,
-            #[cfg(windows)]
             profile,
-            #[cfg(windows)]
             custom,
             #[cfg(windows)]
             versions,
@@ -321,6 +328,12 @@ pub fn run_nmap(
 }
 
 pub enum Event {
+    Coverage {
+        checked: usize,
+        planned: usize,
+    },
+    #[cfg(windows)]
+    Name(usize, String),
     #[cfg(windows)]
     Progress(String, f32),
     Found(usize),
@@ -339,6 +352,12 @@ pub fn execute(
         Target::Network(net) => {
             let discovery = run(&["-sn".into()], &[net.to_string()], 120);
             messages("Обнаружение", &discovery, &mut send);
+            if let Some(checked) = discovery.addresses_scanned {
+                let planned = 1usize
+                    .checked_shl(32 - u32::from(net.prefix_len()))
+                    .unwrap_or(usize::MAX);
+                send(Event::Coverage { checked, planned });
+            }
             plan.args.push("-Pn".into());
             discovery
                 .hosts

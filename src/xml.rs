@@ -70,7 +70,7 @@ fn records(bytes: &[u8], run: &mut Run) -> Result<(), Box<dyn Error>> {
         let event = reader.read_event()?;
         match &event {
             Event::Start(tag) | Event::Empty(tag)
-                if matches!(tag.name().as_ref(), b"host" | b"finished") =>
+                if matches!(tag.name().as_ref(), b"host" | b"finished" | b"hosts") =>
             {
                 if matches!(event, Event::Start(_)) {
                     reader.read_to_end(tag.name())?;
@@ -79,7 +79,9 @@ fn records(bytes: &[u8], run: &mut Run) -> Result<(), Box<dyn Error>> {
                     std::str::from_utf8(&bytes[start..reader.buffer_position() as usize])?;
                 let doc = Document::parse(fragment)?;
                 let root = doc.root_element();
-                if root.has_tag_name("finished") {
+                if root.has_tag_name("hosts") {
+                    run.addresses_scanned = root.attribute("total").and_then(|v| v.parse().ok());
+                } else if root.has_tag_name("finished") {
                     finished = true;
                     if root.attribute("exit") == Some("error") {
                         run.error = root
