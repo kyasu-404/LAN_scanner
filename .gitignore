@@ -1,2 +1,14 @@
 /target/
 /dist/
+
+# Local OS / editor / temporary files
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.rs.bk
+*.swp
+*.swo
+*.tmp
+*.log

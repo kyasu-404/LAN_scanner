@@ -1,0 +1,269 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: Build, test, and package (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag matches Cargo.toml
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Release tag '$tag' must strictly match SemVer format vX.Y.Z."
+          }
+          $tagVersion = $tag.Substring(1)
+
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoVersion) {
+            throw 'Could not find [package] version in Cargo.toml.'
+          }
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag version '$tagVersion' does not match Cargo.toml version '$cargoVersion'."
+          }
+          Write-Host "Validated release tag $tag against Cargo.toml version $cargoVersion."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --release --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Build portable EXE and SHA-256
+        run: .\build-portable.ps1
+
+      - name: Verify SHA-256 and static CRT imports
+        run: |
+          $exePath = 'dist\LAN-Scanner.exe'
+          $shaPath = 'dist\LAN-Scanner.exe.sha256'
+          if (-not (Test-Path -LiteralPath $exePath) -or -not (Test-Path -LiteralPath $shaPath)) {
+            throw 'Expected release artifacts dist\LAN-Scanner.exe and dist\LAN-Scanner.exe.sha256.'
+          }
+
+          $actualHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedLine = "$actualHash  LAN-Scanner.exe`n"
+          $shaBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $shaPath))
+          if ($shaBytes.Length -ge 3 -and $shaBytes[0] -eq 0xEF -and $shaBytes[1] -eq 0xBB -and $shaBytes[2] -eq 0xBF) {
+            throw 'LAN-Scanner.exe.sha256 must not contain a UTF-8 BOM.'
+          }
+          $recorded = [System.Text.UTF8Encoding]::new($false, $true).GetString($shaBytes)
+          if ($recorded -cne $expectedLine) {
+            throw "SHA-256 mismatch or invalid line format: expected '$expectedLine', got '$recorded'."
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $exePath))
+          if ($bytes.Length -lt 0x40) { throw 'PE file is too small.' }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($peOffset -lt 0 -or ($peOffset + 24) -gt $bytes.Length) { throw "Invalid PE header offset $peOffset." }
+          if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) {
+            throw 'Missing PE\0\0 signature.'
+          }
+          $optOffset = $peOffset + 24
+          $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+          $optSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+          if (($optOffset + $optSize + ($numSections * 40)) -gt $bytes.Length) {
+            throw 'Truncated PE optional header or section table.'
+          }
+          $magic = [BitConverter]::ToUInt16($bytes, $optOffset)
+          if ($magic -ne 0x20B) {
+            throw "Expected PE32+ (x64) binary, got optional header magic 0x$($magic.ToString('X'))."
+          }
+          $numDataDirs = [BitConverter]::ToUInt32($bytes, $optOffset + 108)
+          if ($numDataDirs -lt 2) {
+            throw "PE32+ binary has too few data directories ($numDataDirs)."
+          }
+          $importRva = [BitConverter]::ToUInt32($bytes, $optOffset + 120)
+          $delayImportRva = if ($numDataDirs -gt 13) { [BitConverter]::ToUInt32($bytes, $optOffset + 216) } else { 0 }
+          $secTable = $optOffset + $optSize
+          $sections = for ($i = 0; $i -lt $numSections; $i++) {
+            $off = $secTable + $i * 40
+            [PSCustomObject]@{
+              VA = [BitConverter]::ToUInt32($bytes, $off + 12)
+              RawSize = [BitConverter]::ToUInt32($bytes, $off + 16)
+              RawPtr = [BitConverter]::ToUInt32($bytes, $off + 20)
+            }
+          }
+          function Convert-RvaToOffset([uint32]$rva) {
+            foreach ($s in $sections) {
+              if ($rva -ge $s.VA -and ($rva - $s.VA) -lt $s.RawSize) {
+                $fileOff = [int64]($rva - $s.VA) + [int64]$s.RawPtr
+                if ($fileOff -lt 0 -or $fileOff -ge $bytes.Length) {
+                  throw "PE file offset $fileOff out of bounds for RVA $rva."
+                }
+                return [int]$fileOff
+              }
+            }
+            throw "Could not resolve PE RVA $rva."
+          }
+          function Read-AsciiZ([int]$offset) {
+            $end = $offset
+            while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+            if ($end -ge $bytes.Length) { throw "Unterminated ASCII string at offset $offset." }
+            return [System.Text.Encoding]::ASCII.GetString($bytes, $offset, $end - $offset)
+          }
+
+          $imports = @()
+          if ($importRva -ne 0) {
+            $desc = Convert-RvaToOffset $importRva
+            while (($desc + 20) -le $bytes.Length) {
+              $orig = [BitConverter]::ToUInt32($bytes, $desc)
+              $nameRva = [BitConverter]::ToUInt32($bytes, $desc + 12)
+              $first = [BitConverter]::ToUInt32($bytes, $desc + 16)
+              if ($orig -eq 0 -and $nameRva -eq 0 -and $first -eq 0) { break }
+              $imports += Read-AsciiZ (Convert-RvaToOffset $nameRva)
+              $desc += 20
+            }
+          }
+          if ($delayImportRva -ne 0) {
+            $desc = Convert-RvaToOffset $delayImportRva
+            while (($desc + 32) -le $bytes.Length) {
+              $attrs = [BitConverter]::ToUInt32($bytes, $desc)
+              $nameRva = [BitConverter]::ToUInt32($bytes, $desc + 4)
+              $iatRva = [BitConverter]::ToUInt32($bytes, $desc + 12)
+              if ($attrs -eq 0 -and $nameRva -eq 0 -and $iatRva -eq 0) { break }
+              if ($nameRva -ne 0) {
+                $imports += Read-AsciiZ (Convert-RvaToOffset $nameRva)
+              }
+              $desc += 32
+            }
+          }
+          Write-Host "PE imports: $($imports -join ', ')"
+          $forbidden = $imports | Where-Object { $_ -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)' }
+          if ($forbidden) {
+            throw "Dynamic CRT DLLs detected (static CRT required): $($forbidden -join ', ')"
+          }
+
+      - name: Smoke-test EXE without network scan
+        run: |
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = (Resolve-Path -LiteralPath 'dist\LAN-Scanner.exe').Path
+          $psi.Arguments = '--smoke-test'
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(15000)) {
+              if (-not $proc.HasExited) {
+                try { $proc.Kill($true) } catch {}
+              }
+              $proc.WaitForExit()
+              $stderr = if ($stderrTask.Wait(1000)) { $stderrTask.Result.Trim() } else { '' }
+              $details = if ($stderr) { " Stderr: $stderr" } else { '' }
+              throw "LAN-Scanner.exe --smoke-test timed out after 15 seconds.$details"
+            }
+            $proc.WaitForExit()
+            $stderr = if ($stderrTask.Wait(1000)) { $stderrTask.Result.Trim() } else { '' }
+            if ($proc.ExitCode -ne 0) {
+              $details = if ($stderr) { " Stderr: $stderr" } else { '' }
+              throw "LAN-Scanner.exe --smoke-test failed with exit code $($proc.ExitCode).$details"
+            }
+            Write-Host "LAN-Scanner.exe --smoke-test exited with code $($proc.ExitCode)."
+          }
+          finally {
+            $proc.Dispose()
+          }
+
+      - name: Upload CI artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: LAN-Scanner-windows-x64
+          path: |
+            dist/LAN-Scanner.exe
+            dist/LAN-Scanner.exe.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: ci
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: LAN-Scanner-windows-x64
+          path: release-assets
+
+      - name: Re-verify SHA-256 before publishing
+        run: |
+          $actualHash = (Get-FileHash -LiteralPath 'release-assets\LAN-Scanner.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedLine = "$actualHash  LAN-Scanner.exe`n"
+          $shaBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'release-assets\LAN-Scanner.exe.sha256'))
+          if ($shaBytes.Length -ge 3 -and $shaBytes[0] -eq 0xEF -and $shaBytes[1] -eq 0xBB -and $shaBytes[2] -eq 0xBF) {
+            throw 'LAN-Scanner.exe.sha256 must not contain a UTF-8 BOM.'
+          }
+          $recorded = [System.Text.UTF8Encoding]::new($false, $true).GetString($shaBytes)
+          if ($recorded -cne $expectedLine) {
+            throw 'Artifact SHA-256 verification failed before release publish.'
+          }
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            release-assets/LAN-Scanner.exe `
+            release-assets/LAN-Scanner.exe.sha256 `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --title "LAN Scanner $env:GITHUB_REF_NAME" `
+            --generate-notes `
+            --verify-tag

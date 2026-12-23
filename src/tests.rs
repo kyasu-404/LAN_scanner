@@ -570,3 +570,130 @@ fn nmap_coverage_comes_from_run_statistics() {
     assert!(r.incomplete());
     assert!(r.empty_message(false).0.contains("завершить"));
 }
+
+#[test]
+fn app_version_and_title_use_cargo_pkg_version() {
+    assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+    assert!(is_valid_semver(APP_VERSION));
+    assert!(is_valid_semver("0.1.2"));
+    assert!(is_valid_semver("10.20.30"));
+    for bad in [
+        "",
+        "1.0",
+        "1.0.0.0",
+        "01.0.0",
+        "+1.0.0",
+        "1.0.0-rc1",
+        "v1.0.0",
+    ] {
+        assert!(!is_valid_semver(bad), "{bad}");
+    }
+    assert_eq!(app_title(), format!("LAN Scanner v{APP_VERSION}"));
+}
+
+#[test]
+fn smoke_test_arg_detection() {
+    assert!(is_smoke_test_args(["LAN-Scanner.exe", "--smoke-test"]));
+    assert!(!is_smoke_test_args(["LAN-Scanner.exe"]));
+    assert!(!is_smoke_test_args(["LAN-Scanner.exe", "--version"]));
+    assert!(!is_smoke_test_args(["LAN-Scanner.exe", "--SMOKE-TEST"]));
+    assert!(!is_smoke_test_args(["LAN-Scanner.exe", "--smoke-test=1"]));
+    assert!(!is_smoke_test_args([
+        "LAN-Scanner.exe",
+        "--smoke-test",
+        "--extra"
+    ]));
+}
+
+#[test]
+fn radar_icon_renders_expected_colors_and_sizes() {
+    for size in [16u32, 32, 64, 256] {
+        let rgba = icon::render_radar_rgba(size);
+        assert_eq!(rgba.len(), (size * size * 4) as usize);
+        // Top-left corner is outside the radar circle -> transparent.
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // Center pixel is the mint radar hub.
+        let mid = size / 2;
+        let center_offset = ((mid * size + mid) * 4) as usize;
+        assert_eq!(&rgba[center_offset..center_offset + 4], &icon::ICON_MINT);
+    }
+}
+
+#[test]
+fn smoke_test_initializes_without_network_or_nmap() {
+    run_smoke_test().expect("headless smoke test should succeed without network or Nmap");
+}
+
+#[test]
+fn host_limit_formats_in_human_readable_russian() {
+    assert_eq!(ui::format_host_limit(45), "До 45 с на хост");
+    assert_eq!(ui::format_host_limit(90), "До 1,5 мин на хост");
+    assert_eq!(ui::format_host_limit(180), "До 3 мин на хост");
+    assert_eq!(ui::format_host_limit(900), "До 15 мин на хост");
+    assert_eq!(ui::format_host_limit(125), "До 2 мин 5 с на хост");
+}
+
+#[cfg(windows)]
+#[test]
+fn adapter_subnet_normalization_filters_non_scannable_addresses() {
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([192, 168, 10, 42].into(), 24),
+        Some("192.168.10.0/24".into())
+    );
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([10, 8, 0, 5].into(), 16),
+        Some("10.8.0.0/16".into())
+    );
+    // Loopback, unspecified, link-local APIPA, and invalid prefix lengths are excluded.
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([127, 0, 0, 1].into(), 8),
+        None
+    );
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([0, 0, 0, 0].into(), 24),
+        None
+    );
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([169, 254, 12, 34].into(), 16),
+        None
+    );
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([192, 168, 1, 1].into(), 0),
+        None
+    );
+    assert_eq!(
+        windows_net::normalize_adapter_subnet([192, 168, 1, 1].into(), 33),
+        None
+    );
+}
+
+#[test]
+fn comparison_summary_exposes_structured_card_metadata() {
+    let mut cmp = compare::Comparison::default();
+    assert!(cmp.summary(0).is_none());
+    assert!(cmp.summary(1).is_none());
+
+    let mut first = ready_results();
+    first.started_at = "01.01.2026 10:00:00".into();
+    first.tcp_scope = "FAST".into();
+    cmp.remember(&first);
+
+    let mut second = ready_results();
+    second.started_at = "01.01.2026 11:00:00".into();
+    second.tcp_scope = "BALANCED".into();
+    second.cancelled = true;
+    cmp.remember(&second);
+
+    let old = cmp.summary(0).expect("old snapshot summary");
+    assert_eq!(old.started_at, "01.01.2026 10:00:00");
+    assert_eq!(old.target, "192.168.0.0/16");
+    assert_eq!(old.mode, "Portable");
+    assert_eq!(old.tcp_scope, "FAST");
+    assert_eq!(old.hosts, 1);
+    assert!(!old.incomplete);
+
+    let new = cmp.summary(1).expect("new snapshot summary");
+    assert_eq!(new.started_at, "01.01.2026 11:00:00");
+    assert_eq!(new.mode, "Portable");
+    assert!(new.incomplete);
+}

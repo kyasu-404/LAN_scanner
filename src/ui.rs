@@ -15,26 +15,8 @@ const GREEN: Color = Color::from_rgb(3, 124, 96);
 const WHITE: Color = Color::WHITE;
 
 pub fn icon() -> egui::IconData {
-    let mut rgba = Vec::new();
-    for y in -32..32i32 {
-        for x in -32..32i32 {
-            let d = ((x * x + y * y) as f32).sqrt();
-            let color = if d > 31. {
-                Color::TRANSPARENT
-            } else if d < 4.
-                || (d - 14.).abs() < 1.4
-                || (d - 24.).abs() < 1.4
-                || (x > 0 && (x + y).abs() <= 2)
-            {
-                Color::from_rgb(98, 239, 205)
-            } else {
-                INK
-            };
-            rgba.extend(color.to_array());
-        }
-    }
     egui::IconData {
-        rgba,
+        rgba: crate::icon::render_radar_rgba(64),
         width: 64,
         height: 64,
     }
@@ -68,6 +50,28 @@ pub fn style(ctx: &egui::Context) {
 
 fn caption(ui: &mut Ui, label: &str) {
     ui.label(Text::new(label).size(13.).color(MUTED).strong());
+}
+
+pub fn format_host_limit(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("До {seconds} с на хост")
+    } else if seconds.is_multiple_of(60) {
+        format!("До {} мин на хост", seconds / 60)
+    } else if seconds.is_multiple_of(30) {
+        format!("До {},5 мин на хост", seconds / 60)
+    } else {
+        format!("До {} мин {} с на хост", seconds / 60, seconds % 60)
+    }
+}
+
+fn paint_chevron(ui: &Ui, center: egui::Pos2, color: Color) {
+    let p = ui.painter();
+    let stroke = Stroke::new(1.5_f32, color);
+    let left = center + Vec2::new(-3.5, -1.5);
+    let mid = center + Vec2::new(0., 2.0);
+    let right = center + Vec2::new(3.5, -1.5);
+    p.line_segment([left, mid], stroke);
+    p.line_segment([mid, right], stroke);
 }
 
 fn info(ui: &mut Ui, hint: &str) {
@@ -105,7 +109,8 @@ fn action(ui: &mut Ui, text: &str, color: Color, size: [f32; 2]) -> bool {
 }
 
 impl Settings {
-    fn controls(&mut self, ui: &mut Ui, deep: bool, enhanced: bool) {
+    fn controls(&mut self, ui: &mut Ui, deep: bool, enhanced: bool) -> bool {
+        let mut subnet_selected = false;
         ui.add_space(10.);
         if deep {
             caption(ui, "IPv4-адрес");
@@ -121,9 +126,64 @@ impl Settings {
             } else {
                 "Проверка всех 65 535 TCP-портов. Версии доступны для части сервисов."
             });
-            ui.label(Text::new("Лимит на хост  ·  900 с").color(MUTED).size(13.));
+            ui.label(
+                Text::new(format_host_limit(Profile::Full.seconds()))
+                    .color(MUTED)
+                    .size(13.),
+            );
         } else {
-            caption(ui, "Подсеть IPv4 / CIDR");
+            ui.horizontal(|ui| {
+                caption(ui, "Подсеть IPv4 / CIDR");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn = ui
+                        .add(
+                            Button::new(Text::new("Моя сеть").size(13.).color(BLUE).strong())
+                                .fill(BG)
+                                .stroke(Stroke::new(1_f32, LINE))
+                                .corner_radius(6)
+                                .min_size(Vec2::new(96., 24.)),
+                        )
+                        .on_hover_text("Выбрать подсеть из активных сетевых адаптеров");
+                    paint_chevron(
+                        ui,
+                        egui::pos2(btn.rect.right() - 10., btn.rect.center().y),
+                        BLUE,
+                    );
+                    if btn.clicked()
+                        || (!self.adapters_loaded
+                            && egui::Popup::is_id_open(
+                                ui.ctx(),
+                                egui::Popup::default_response_id(&btn),
+                            ))
+                    {
+                        self.refresh_adapters();
+                    }
+                    egui::Popup::menu(&btn).show(|ui| {
+                        ui.set_min_width(240.);
+                        if self.adapters.is_empty() {
+                            ui.label(
+                                Text::new("Активные IPv4-сети не найдены")
+                                    .size(13.)
+                                    .color(MUTED),
+                            );
+                        } else {
+                            let adapters = self.adapters.clone();
+                            for adapter in adapters {
+                                let label = format!("{}  ·  {}", adapter.name, adapter.cidr);
+                                if ui.button(label).clicked() {
+                                    self.network = adapter.cidr;
+                                    subnet_selected = true;
+                                    ui.close();
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Обновить список адаптеров").clicked() {
+                            self.refresh_adapters();
+                        }
+                    });
+                });
+            });
             ui.add(
                 egui::TextEdit::singleline(&mut self.network)
                     .desired_width(f32::INFINITY)
@@ -164,9 +224,12 @@ impl Settings {
                 }
             };
             ui.label(
-                Text::new(format!("{desc}  ·  {} с на хост", self.profile.seconds()))
-                    .size(13.)
-                    .color(MUTED),
+                Text::new(format!(
+                    "{desc}  ·  {}",
+                    format_host_limit(self.profile.seconds())
+                ))
+                .size(13.)
+                .color(MUTED),
             );
             ui.add_space(6.);
             let ports_hint = "Перечислите порты через запятую, диапазоны — через дефис.\nНапример, 22,80,443,8000-8010.\nДопустимы номера от 1 до 65535. Пустое поле оставляет порты профиля, свой список заменяет их.";
@@ -182,29 +245,41 @@ impl Settings {
             )
             .on_hover_text(ports_hint);
             ui.add_space(4.);
-            let hint = if enhanced {
-                "Сколько найденных устройств проверяет один запуск Nmap (1–256). Результаты появляются по группам. При значении 1 вы увидите устройства по одному, но запусков Nmap будет больше."
-            } else {
-                "Сколько найденных устройств проверять за один этап (1–256). Если найдено 4 устройства, при значении 1 они появятся по одному, при 32 — вместе. При поиске одновременно проверяется до 16 адресов."
-            };
-            ui.horizontal(|ui| {
-                ui.label("Адресов в группе").on_hover_text(hint);
-                info(ui, hint);
-                ui.add(egui::DragValue::new(&mut self.batch).range(1..=256))
-                    .on_hover_text(hint);
-            });
-            ui.checkbox(
-                &mut self.versions,
-                if enhanced {
-                    "Версии сервисов"
-                } else {
-                    "Приветствия сервисов"
-                },
-            );
+            egui::CollapsingHeader::new(Text::new("Дополнительно").size(13.).color(MUTED).strong())
+                .id_salt("advanced_settings")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(2.);
+                    let hint = if enhanced {
+                        "Сколько найденных устройств проверяет один запуск Nmap (1–256). Результаты появляются по группам. При значении 1 вы увидите устройства по одному, но запусков Nmap будет больше."
+                    } else {
+                        "Сколько найденных устройств проверять за один этап (1–256). Если найдено 4 устройства, при значении 1 они появятся по одному, при 32 — вместе. При поиске одновременно проверяется до 16 адресов."
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label("Адресов в группе").on_hover_text(hint);
+                        info(ui, hint);
+                        ui.add(egui::DragValue::new(&mut self.batch).range(1..=256))
+                            .on_hover_text(hint);
+                    });
+                    ui.checkbox(
+                        &mut self.versions,
+                        if enhanced {
+                            "Версии сервисов"
+                        } else {
+                            "Приветствия сервисов"
+                        },
+                    );
+                });
         }
         if !enhanced {
-            ui.label(Text::new("Portable работает в локальных сетях. Для определения ОС нужен расширенный режим.").size(13.).color(MUTED));
-            return;
+            ui.label(
+                Text::new(
+                    "Portable работает в локальных сетях. Для определения ОС нужен расширенный режим.",
+                )
+                .size(13.)
+                .color(MUTED),
+            );
+            return subnet_selected;
         }
         let os = if deep {
             &mut self.deep_os
@@ -219,6 +294,7 @@ impl Settings {
                     .color(MUTED),
             );
         }
+        subnet_selected
     }
 }
 
@@ -327,35 +403,41 @@ impl Scanner {
                     );
                     ui.add_space(3.);
                     ui.label(Text::new("LAN Scanner").size(21.).strong().color(WHITE));
+                    ui.label(
+                        Text::new(format!("v{}", crate::APP_VERSION))
+                            .size(13.)
+                            .color(Color::from_rgb(168, 193, 217)),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let enhanced = self.enhanced().is_some();
                         let status = if self.check.is_some() {
-                            "Проверка компонентов…"
+                            "Проверка…"
                         } else if enhanced {
                             "Расширенный"
                         } else {
                             "Portable"
                         };
-                        let link = if enhanced {
-                            "Nmap и Npcap"
-                        } else {
-                            "Как включить расширенный режим?"
-                        };
-                        if ui
+                        let mode_btn = ui
                             .add(
-                                Button::new(Text::new(link).color(WHITE))
+                                Button::new(Text::new(format!("   {status}    ")).color(WHITE))
                                     .fill(Color::from_rgb(46, 75, 105))
+                                    .stroke(Stroke::new(1_f32, Color::from_rgb(70, 104, 138)))
                                     .corner_radius(6),
                             )
-                            .clicked()
-                        {
+                            .on_hover_text("Диагностика компонентов Nmap и Npcap и выбор режима");
+                        ui.painter().circle_filled(
+                            egui::pos2(mode_btn.rect.left() + 12., mode_btn.rect.center().y),
+                            4.,
+                            mint,
+                        );
+                        paint_chevron(
+                            ui,
+                            egui::pos2(mode_btn.rect.right() - 12., mode_btn.rect.center().y),
+                            mint,
+                        );
+                        if mode_btn.clicked() {
                             self.show_components = true;
                         }
-                        ui.add_space(6.);
-                        ui.label(Text::new(status).color(mint));
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(9.), egui::Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 4., mint);
                     });
                 });
             });
@@ -390,7 +472,9 @@ impl Scanner {
                                     }
                                 }
                             });
-                            self.settings.controls(ui, self.deep, enhanced);
+                            if self.settings.controls(ui, self.deep, enhanced) {
+                                self.input_error.clear();
+                            }
                         });
                         ui.add_space(12.);
                         if !self.input_error.is_empty() {
@@ -716,89 +800,191 @@ impl crate::compare::Comparison {
         egui::Window::new("Сравнение сканирований")
             .open(&mut open)
             .collapsible(false)
-            .default_width(710.)
-            .min_width(520.)
-            .max_height((ctx.content_rect().height() - 80.).max(350.))
-            .show(ctx, |ui| self.contents(ui, frame));
+            .frame(Frame::window(&ctx.style()).fill(BG).inner_margin(16))
+            .default_width(760.)
+            .min_width(580.)
+            .max_height((ctx.content_rect().height() - 80.).max(380.))
+            .show(ctx, |ui| self.contents(ui, Some(frame)));
         self.open = open;
     }
 
-    fn contents(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        ui.label(Text::new("Два последних запуска хранятся до закрытия приложения. Для сравнения с прошлым сеансом откройте JSON-отчёт.").color(MUTED));
-        for (i, title) in ["Было", "Стало"].into_iter().enumerate() {
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong(title);
-                if ui.button("Открыть JSON…").clicked()
-                    && let Some(file) = rfd::FileDialog::new()
-                        .set_parent(frame)
-                        .set_title(format!("{title} — выберите отчёт"))
-                        .add_filter("Отчёт LAN Scanner", &["json"])
-                        .pick_file()
-                {
-                    self.select(i, Some(&file));
-                }
-                if self.imported(i) && ui.button("Сбросить выбор").clicked() {
-                    self.select(i, None);
-                }
-            });
-            if let Some(text) = self.description(i) {
-                ui.add(egui::Label::new(text.as_str()).truncate())
-                    .on_hover_text(text);
-            } else {
-                ui.colored_label(
-                    MUTED,
-                    if i == 0 {
-                        "Нет предыдущего запуска"
-                    } else {
-                        "Нет завершённого запуска"
-                    },
-                );
-            }
-        }
-        ui.separator();
-        if let Some(error) = &self.error {
-            ui.colored_label(RED, error);
-        } else if let Some(diff) = &self.diff {
-            for msg in &diff.warnings {
-                ui.colored_label(Color::from_rgb(146, 81, 4), *msg);
-            }
-            if diff.changes.is_empty() {
-                ui.strong("В полученных данных различий не найдено.");
-            } else {
-                ui.strong(format!("Различий: {}", diff.changes.len()));
-                ScrollArea::vertical()
-                    .id_salt("changes")
-                    .auto_shrink([false, true])
-                    .max_height((ui.ctx().content_rect().height() - 420.).clamp(115., 420.))
-                    .show(ui, |ui| {
-                        for change in &diff.changes {
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(Text::new(change.title).strong().color(
-                                    if change.uncertain {
-                                        Color::from_rgb(146, 81, 4)
-                                    } else {
-                                        BLUE
-                                    },
-                                ));
-                                ui.label(&change.device);
-                            });
-                            if !change.details.is_empty() {
-                                ui.label(&change.details);
-                            }
+    fn snapshot_card(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        title: &str,
+        frame: Option<&eframe::Frame>,
+    ) {
+        Frame::new()
+            .fill(WHITE)
+            .stroke(Stroke::new(1_f32, LINE))
+            .corner_radius(10)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_min_height(148.);
+                ui.horizontal(|ui| {
+                    ui.label(Text::new(title).size(16.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Открыть JSON…").clicked()
+                            && let Some(frame) = frame
+                            && let Some(file) = rfd::FileDialog::new()
+                                .set_parent(frame)
+                                .set_title(format!("{title} — выберите отчёт"))
+                                .add_filter("Отчёт LAN Scanner", &["json"])
+                                .pick_file()
+                        {
+                            self.select(index, Some(&file));
+                        }
+                        if self.imported(index) && ui.button("Сбросить").clicked() {
+                            self.select(index, None);
                         }
                     });
-            }
-        } else {
-            ui.label("Выберите два отчёта для одной подсети или одного IPv4-адреса.");
-        }
+                });
+                ui.add_space(4.);
+                if let Some(summary) = self.summary(index) {
+                    let source_label = if summary.file.is_empty() {
+                        "Текущий сеанс"
+                    } else {
+                        summary.file
+                    };
+                    let source = ui.add(
+                        egui::Label::new(Text::new(source_label).size(13.).color(MUTED)).truncate(),
+                    );
+                    if !summary.file.is_empty() {
+                        source.on_hover_text(summary.file);
+                    }
+                    ui.add_space(6.);
+                    let mode_text = if summary.mode.is_empty() {
+                        "—".to_owned()
+                    } else if summary.tcp_scope.is_empty() {
+                        summary.mode.to_owned()
+                    } else {
+                        format!("{}  ·  {}", summary.mode, summary.tcp_scope)
+                    };
+                    egui::Grid::new(("cmp_card", index))
+                        .num_columns(2)
+                        .spacing([12., 4.])
+                        .show(ui, |ui| {
+                            caption(ui, "Дата");
+                            ui.label(if summary.started_at.is_empty() {
+                                "—"
+                            } else {
+                                summary.started_at
+                            });
+                            ui.end_row();
+
+                            caption(ui, "Подсеть");
+                            ui.label(if summary.target.is_empty() {
+                                "—"
+                            } else {
+                                summary.target
+                            });
+                            ui.end_row();
+
+                            caption(ui, "Режим");
+                            ui.add(egui::Label::new(mode_text.as_str()).truncate())
+                                .on_hover_text(mode_text);
+                            ui.end_row();
+
+                            caption(ui, "Статус");
+                            ui.horizontal(|ui| {
+                                if summary.incomplete {
+                                    ui.label(Text::new("Неполный отчёт").color(RED).strong());
+                                } else {
+                                    ui.label(Text::new("Полный отчёт").color(GREEN).strong());
+                                }
+                                ui.label(
+                                    Text::new(format!("·  Хостов: {}", summary.hosts))
+                                        .size(13.)
+                                        .color(MUTED),
+                                );
+                            });
+                            ui.end_row();
+                        });
+                } else {
+                    ui.add_space(14.);
+                    ui.label(
+                        Text::new(if index == 0 {
+                            "Нет предыдущего запуска"
+                        } else {
+                            "Нет завершённого запуска"
+                        })
+                        .color(MUTED)
+                        .strong(),
+                    );
+                    ui.label(
+                        Text::new("Выполните сканирование или выберите сохранённый JSON-отчёт.")
+                            .size(13.)
+                            .color(MUTED),
+                    );
+                }
+            });
+    }
+
+    fn contents(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
+        ui.label(
+            Text::new("Два последних запуска хранятся до закрытия приложения. Для сравнения с прошлым сеансом откройте JSON-отчёт.")
+                .size(13.)
+                .color(MUTED),
+        );
+        ui.add_space(8.);
+        ui.columns(2, |cols| {
+            self.snapshot_card(&mut cols[0], 0, "Было", frame);
+            self.snapshot_card(&mut cols[1], 1, "Стало", frame);
+        });
+        ui.add_space(10.);
+        Frame::new()
+            .fill(WHITE)
+            .stroke(Stroke::new(1_f32, LINE))
+            .corner_radius(10)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if let Some(error) = &self.error {
+                    ui.colored_label(RED, error);
+                } else if let Some(diff) = &self.diff {
+                    for msg in &diff.warnings {
+                        ui.colored_label(Color::from_rgb(146, 81, 4), *msg);
+                    }
+                    if diff.changes.is_empty() {
+                        ui.strong("В полученных данных различий не найдено.");
+                    } else {
+                        ui.strong(format!("Различий: {}", diff.changes.len()));
+                        ScrollArea::vertical()
+                            .id_salt("changes")
+                            .auto_shrink([false, true])
+                            .max_height((ui.ctx().content_rect().height() - 420.).clamp(115., 420.))
+                            .show(ui, |ui| {
+                                for change in &diff.changes {
+                                    ui.separator();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(Text::new(change.title).strong().color(
+                                            if change.uncertain {
+                                                Color::from_rgb(146, 81, 4)
+                                            } else {
+                                                BLUE
+                                            },
+                                        ));
+                                        ui.label(&change.device);
+                                    });
+                                    if !change.details.is_empty() {
+                                        ui.label(&change.details);
+                                    }
+                                }
+                            });
+                    }
+                } else {
+                    ui.label(
+                        Text::new("Выберите два отчёта для одной подсети или одного IPv4-адреса.")
+                            .color(MUTED),
+                    );
+                }
+            });
     }
 }
 
-impl eframe::App for Scanner {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.poll(ctx);
+impl Scanner {
+    pub(crate) fn render_ui(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.header(ctx);
         self.sidebar(ctx);
         let busy = self.job.is_some();
@@ -811,7 +997,9 @@ impl eframe::App for Scanner {
                     ui.label(Text::new("Результаты").size(21.).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(!busy && !self.pending && data.can_save(), |ui| {
-                            if action(ui, "Сохранить…", BLUE, [120., 34.]) {
+                            if action(ui, "Сохранить…", BLUE, [120., 34.])
+                                && let Some(frame) = frame
+                            {
                                 data.save(frame, self.format, self.deep);
                             }
                         });
@@ -885,8 +1073,17 @@ impl eframe::App for Scanner {
             self.deep = true;
             self.input_error.clear();
         }
-        comparison.window(ctx, frame);
+        if let Some(frame) = frame {
+            comparison.window(ctx, frame);
+        }
         self.components_window(ctx);
+    }
+}
+
+impl eframe::App for Scanner {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.render_ui(ctx, Some(frame));
     }
 }
 
@@ -925,5 +1122,125 @@ fn zero_progress_has_a_track_without_blue_fill() {
         } else {
             assert!((fill.unwrap().1 - width / 4.).abs() < 1.);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn header_displays_app_version() {
+    let ctx = egui::Context::default();
+    let mut app = Scanner::init(&ctx, false);
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        app.render_ui(ctx, None);
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    let version = format!("v{}", crate::APP_VERSION);
+    assert!(
+        texts.iter().any(|t| t.contains("LAN Scanner")),
+        "header did not render app name: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains(&version)),
+        "header did not render version {version}: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Portable")),
+        "header did not render compact Portable mode button: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("Как включить расширенный режим?")),
+        "old verbose header button should be replaced by compact mode button: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Моя сеть")),
+        "sidebar did not render subnet picker button: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("До 3 мин на хост")),
+        "sidebar did not render human-readable host time limit: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Дополнительно")),
+        "sidebar did not render collapsible advanced section: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("Адресов в группе")),
+        "advanced batch setting should be collapsed by default: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("Приветствия сервисов")),
+        "advanced banners setting should be collapsed by default: {texts:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn comparison_cards_render_before_and_after_metadata() {
+    let ctx = egui::Context::default();
+    style(&ctx);
+    let mut cmp = crate::compare::Comparison::default();
+    let complete = Results {
+        target: "192.168.1.0/24".into(),
+        mode: "Portable",
+        started_at: "23.12.2026 10:15:00".into(),
+        tcp_scope: "FAST".into(),
+        finished: true,
+        total: Some(0),
+        ..Default::default()
+    };
+    let incomplete = Results {
+        target: "192.168.1.0/24".into(),
+        mode: "Portable",
+        started_at: "23.12.2026 11:30:00".into(),
+        tcp_scope: "BALANCED".into(),
+        finished: true,
+        cancelled: true,
+        total: Some(1),
+        ..Default::default()
+    };
+    cmp.remember(&complete);
+    cmp.remember(&incomplete);
+    cmp.open = true;
+
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            cmp.contents(ui, None);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    for expected in [
+        "Было",
+        "Стало",
+        "23.12.2026 10:15:00",
+        "23.12.2026 11:30:00",
+        "192.168.1.0/24",
+        "Полный отчёт",
+        "Неполный отчёт",
+    ] {
+        assert!(
+            texts.iter().any(|t| t.contains(expected)),
+            "comparison cards missing '{expected}': {texts:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                collect_text(s, out);
+            }
+        }
+        _ => {}
     }
 }

@@ -92,6 +92,16 @@ pub fn validate(target: &Target) -> Result<(), String> {
     }
 }
 
+pub(crate) fn verify_embedded_tables() -> Result<(), String> {
+    if VENDORS.is_empty() {
+        return Err("Встроенный справочник OUI пуст.".into());
+    }
+    if SERVICES.is_empty() || !SERVICES.contains_key(&80) {
+        return Err("Встроенный справочник TCP-сервисов некорректен.".into());
+    }
+    Ok(())
+}
+
 fn identify(host: &mut Host, mac: [u8; 6]) {
     host.mac = mac.map(|n| format!("{n:02X}")).join(":");
     if mac[0] & 2 == 0 {

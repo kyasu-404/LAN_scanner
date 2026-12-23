@@ -146,6 +146,7 @@ impl Snapshot {
         Ok(snap)
     }
 
+    #[cfg(test)]
     fn description(&self) -> String {
         let s = &self.scan;
         let mut parts = vec![];
@@ -331,6 +332,16 @@ fn compare(old: &Snapshot, new: &Snapshot) -> Result<Diff, String> {
     Ok(diff)
 }
 
+pub struct SnapshotSummary<'a> {
+    pub file: &'a str,
+    pub started_at: &'a str,
+    pub target: &'a str,
+    pub mode: &'a str,
+    pub tcp_scope: &'a str,
+    pub hosts: usize,
+    pub incomplete: bool,
+}
+
 #[derive(Default)]
 pub struct Comparison {
     pub open: bool,
@@ -363,9 +374,24 @@ impl Comparison {
         self.refresh();
     }
 
+    #[cfg(test)]
     pub fn description(&self, i: usize) -> Option<String> {
         self.source(i).map(Snapshot::description)
     }
+
+    pub fn summary(&self, i: usize) -> Option<SnapshotSummary<'_>> {
+        let snap = self.source(i)?;
+        Some(SnapshotSummary {
+            file: &snap.file,
+            started_at: &snap.scan.started_at,
+            target: &snap.scan.target,
+            mode: &snap.scan.mode,
+            tcp_scope: &snap.scan.tcp_scope,
+            hosts: snap.hosts.len(),
+            incomplete: snap.scan.incomplete,
+        })
+    }
+
     pub fn imported(&self, i: usize) -> bool {
         self.files[i].is_some()
     }

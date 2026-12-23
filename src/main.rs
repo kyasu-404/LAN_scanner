@@ -2,6 +2,7 @@
 
 mod compare;
 mod engine;
+mod icon;
 mod model;
 #[cfg(windows)]
 mod names;
@@ -21,6 +22,7 @@ use model::Host;
 use report::Format;
 use scan::{Event, Plan, Profile, Target};
 use std::{
+    ffi::OsStr,
     path::PathBuf,
     sync::{
         Arc,
@@ -30,6 +32,35 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub(crate) fn app_title() -> String {
+    format!("LAN Scanner v{APP_VERSION}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NetworkAdapter {
+    pub name: String,
+    pub cidr: String,
+}
+
+fn detect_local_subnets() -> Vec<NetworkAdapter> {
+    #[cfg(windows)]
+    {
+        windows_net::local_subnets()
+            .into_iter()
+            .map(|a| NetworkAdapter {
+                name: a.name,
+                cidr: a.cidr,
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 struct Settings {
     network: String,
@@ -41,6 +72,8 @@ struct Settings {
     deep_os: bool,
     privileged: bool,
     batch: usize,
+    adapters: Vec<NetworkAdapter>,
+    adapters_loaded: bool,
 }
 
 impl Settings {
@@ -56,7 +89,14 @@ impl Settings {
             deep_os: privileged,
             privileged,
             batch: 32,
+            adapters: Vec::new(),
+            adapters_loaded: false,
         }
+    }
+
+    fn refresh_adapters(&mut self) {
+        self.adapters = detect_local_subnets();
+        self.adapters_loaded = true;
     }
     fn plan(&self, deep: bool) -> Result<Plan, String> {
         if deep {
@@ -266,7 +306,11 @@ struct Scanner {
 
 impl Scanner {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        ui::style(&cc.egui_ctx);
+        Self::init(&cc.egui_ctx, true)
+    }
+
+    pub(crate) fn init(ctx: &egui::Context, detect_components: bool) -> Self {
+        ui::style(ctx);
         let mut app = Self {
             settings: Settings::new(),
             deep: false,
@@ -281,7 +325,10 @@ impl Scanner {
             pending: false,
             input_error: String::new(),
         };
-        app.check_nmap();
+        if detect_components {
+            app.check_nmap();
+            app.settings.refresh_adapters();
+        }
         app
     }
     fn check_nmap(&mut self) {
@@ -377,7 +424,84 @@ impl Drop for Scanner {
     }
 }
 
+fn is_smoke_test_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    matches!(
+        (iter.next(), iter.next()),
+        (Some(flag), None) if flag.as_ref() == "--smoke-test"
+    )
+}
+
+fn is_valid_semver(version: &str) -> bool {
+    let mut parts = version.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if [a, b, c].into_iter().all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && (part == "0" || !part.starts_with('0'))
+            })
+    )
+}
+
+fn run_smoke_test() -> Result<(), String> {
+    if !is_valid_semver(APP_VERSION) {
+        return Err(format!("Некорректная версия приложения: {APP_VERSION}"));
+    }
+
+    let icon = ui::icon();
+    let expected_rgba = (icon.width as usize)
+        .checked_mul(icon.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if icon.width != 64 || icon.height != 64 || expected_rgba != Some(icon.rgba.len()) {
+        return Err("Некорректные данные иконки приложения.".into());
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = Scanner::init(&ctx, false);
+    if app.job.is_some() || app.check.is_some() {
+        return Err("При инициализации smoke-теста не должны запускаться фоновые потоки.".into());
+    }
+
+    let plan = app.settings.plan(false)?;
+    #[cfg(windows)]
+    {
+        portable::validate(&plan.target)?;
+        if portable::port_list(&plan).is_empty() {
+            return Err("Пустой список TCP-портов по умолчанию.".into());
+        }
+        portable::verify_embedded_tables()?;
+    }
+    #[cfg(not(windows))]
+    let _ = plan;
+
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        app.render_ui(ctx, None);
+    });
+    if output.shapes.is_empty() {
+        return Err("Headless-кадр интерфейса не сформировал элементов отрисовки.".into());
+    }
+    if app.job.is_some() || app.check.is_some() {
+        return Err(
+            "Рендер стартового кадра не должен запускать сканирование или проверку Nmap.".into(),
+        );
+    }
+    Ok(())
+}
+
 fn main() -> eframe::Result {
+    if is_smoke_test_args(std::env::args_os()) {
+        if let Err(err) = run_smoke_test() {
+            eprintln!("Smoke test failed: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120., 720.])
@@ -386,7 +510,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "LAN Scanner",
+        &app_title(),
         options,
         Box::new(|cc| Ok(Box::new(Scanner::new(cc)))),
     )
